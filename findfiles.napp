@@ -1,0 +1,63 @@
+[NovaApp]
+Name=文件搜索
+Exec=findfiles
+Comment=按名称或内容搜索整个文件系统
+Icon=folder
+Color=#E67E22
+Desktop=1
+Width=520
+Height=430
+
+[Script]
+heading "文件搜索"
+label "关键词"
+field key
+button "按文件名查找" -> byname
+button "搜索文件内容" -> bytext
+heading "结果"
+print res
+heading "打开结果"
+label "填入上面列出的某条路径："
+field path
+button "打开" -> openit
+button "用编辑器打开" -> editit
+return
+
+byname:
+if key == ""
+let res = "请先输入关键词。"
+return
+endif
+run res "find " + key
+if res == ""
+let res = "没有找到名称包含该关键词的文件。"
+endif
+return
+
+bytext:
+if key == ""
+let res = "请先输入关键词。"
+return
+endif
+run res "grep " + key
+if res == ""
+let res = "没有文件内容包含该关键词。"
+endif
+return
+
+openit:
+if path == ""
+let res = "请先填入要打开的路径。"
+return
+endif
+open path
+return
+
+editit:
+if path == ""
+let res = "请先填入要编辑的路径。"
+return
+endif
+run out "edit " + path
+let res = "已在编辑器中打开。"
+return

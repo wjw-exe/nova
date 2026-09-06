@@ -1,0 +1,50 @@
+[NovaApp]
+Name=待办清单
+Exec=todo
+Comment=任务保存在 /home/todo.txt
+Icon=notes
+Color=#E67E22
+Desktop=1
+Width=480
+Height=430
+
+[Script]
+title "待办清单"
+heading "待办清单"
+label "每条任务会带时间戳，保存在 /home/todo.txt"
+field task
+button "添加任务" -> add
+button "清空全部" -> wipe
+button "刷新列表" -> refresh
+label ""
+heading "任务列表"
+run list cat /home/todo.txt
+print list
+label ""
+print status
+label ""
+let info = "文件大小 " + size("/home/todo.txt") + " 字节，剩余空间 " + free() + " KiB"
+print info
+return
+
+add:
+if task == ""
+let status = "提示：先在输入框里写点什么"
+return
+endif
+let stamp = date() + " " + time()
+let line = "· " + task + "    (" + stamp + ")"
+appendfile /home/todo.txt line
+appendfile /home/todo.txt "\n"
+let status = "已添加：" + task
+let task = ""
+return
+
+wipe:
+writefile /home/todo.txt ""
+let status = "已清空全部任务"
+return
+
+refresh:
+let status = "列表已刷新"
+return

@@ -1,0 +1,24 @@
+[NovaApp]
+Name=下载器
+Exec=downloader
+Comment=从网络上下载文件
+Icon=network
+Color=#3DAEE9
+Desktop=1
+Width=470
+Height=300
+
+[Script]
+heading "下载文件"
+label "网址"
+field url
+label "保存到"
+field dest
+button "开始下载" -> go
+label ""
+print status
+return
+
+go:
+download url dest
+return

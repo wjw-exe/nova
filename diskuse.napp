@@ -1,0 +1,23 @@
+[NovaApp]
+Name=磁盘用量
+Exec=diskuse
+Comment=查看 NovaFS 容量占用
+Icon=disk
+Color=#27AE60
+Desktop=1
+Width=430
+Height=250
+
+[Script]
+heading "文件系统"
+run usage df
+print usage
+label ""
+let pct = "剩余 " + free() + " KiB，共 " + total() + " KiB"
+print pct
+label ""
+button "刷新" -> refresh
+return
+
+refresh:
+return

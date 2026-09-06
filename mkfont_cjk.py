@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Generate the 16x16 CJK bitmap font used by NovaOS.
+
+The kernel already ships an 8x16 ASCII font; Chinese needs a real glyph
+table.  Rasterising is done here at build time: the Noto Sans CJK outline
+font is drawn at a large size and downsampled to 16x16, which stays far
+more legible than rendering straight to 16 px.
+
+Character set = GB2312 level 1 + 2 (6763 characters, essentially all
+everyday Chinese) plus every non-ASCII character that actually appears in
+the kernel sources and the bundled documents.
+
+Usage:
+    python3 tools/mkfont_cjk.py [extra_dir ...]
+"""
+import glob
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.join(HERE, "..")
+OUT = os.path.join(ROOT, "kernel", "font_cjk_data.c")
+
+FONT_PATH = (
+    "/nix/store/smgbvz9sqcikc18vf3i9ry2p5zlnb7h5-noto-fonts-cjk-sans-2.004"
+    "/share/fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc"
+)
+
+# rasteriser settings, chosen by eye against 16x16 previews
+CANVAS = 32          # off-screen render size in pixels
+SRC_SIZE = 30        # outline point size drawn into CANVAS
+THRESHOLD = 100      # grey level above which a pixel is "on"
+WEIGHT = 400         # Noto CJK VF defaults to Thin(100), far too light
+OUT_SIZE = 16        # final glyph box
+GLYPH_BYTES = 32     # 16 rows x 2 bytes
+
+
+def gb2312_chars():
+    """Every Han character in GB2312 (levels 1 and 2)."""
+    out = []
+    for hi in range(0xB0, 0xF8):          # level 1: b0a1..d7f9
+        for lo in range(0xA1, 0xFF):
+            try:
+                out.append(bytes([hi, lo]).decode("gb2312"))
+            except UnicodeDecodeError:
+                pass
+    for hi in range(0xD8, 0xF8):          # level 2: d8a1..f7fe
+        for lo in range(0xA1, 0xFF):
+            try:
+                out.append(bytes([hi, lo]).decode("gb2312"))
+            except UnicodeDecodeError:
+                pass
+    return out
+
+
+def scan_sources(extra_dirs):
+    """Collect every non-ASCII character used in the tree."""
+    found = set()
+    pats = [os.path.join(ROOT, "kernel", "*.c"),
+            os.path.join(ROOT, "kernel", "*.h"),
+            os.path.join(ROOT, "rootfs", "**", "*")]
+    for d in extra_dirs:
+        pats.append(os.path.join(d, "**", "*"))
+
+    files = []
+    for p in pats:
+        files.extend(glob.glob(p, recursive=True))
+
+    for fn in files:
+        if not os.path.isfile(fn):
+            continue
+        try:
+            with open(fn, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        for ch in text:
+            if ord(ch) > 127:
+                found.add(ch)
+    return found
+
+
+def main():
+    from PIL import Image, ImageDraw, ImageFont
+
+    if not os.path.exists(FONT_PATH):
+        sys.exit("CJK font not found: %s" % FONT_PATH)
+
+    extra = sys.argv[1:]
+    chars = set(gb2312_chars())
+    scanned = scan_sources(extra)
+    chars |= scanned
+
+    # printable non-ASCII only; drop control and combining marks
+    chars = {c for c in chars if ord(c) >= 0x00A0}
+
+    # Always include the punctuation and symbols that turn up in Chinese
+    # text, even when no source file happens to contain them yet.
+    for c in ("\u2018\u2019\u201c\u201d\u300a\u300b\u3008\u3009"
+              "\u300e\u300f\u2013\u2014\u2026\u00b7\uff5e\uffe5"
+              "\u2103\u00b0\u2032\u2033\u3001\u3002\uff01\uff08"
+              "\uff09\uff0c\uff1a\uff1b\uff1f\u300c\u300d"):
+        chars.add(c)
+
+    ordered = sorted(chars, key=ord)
+
+    print("glyphs to render: %d  (%d from sources)"
+          % (len(ordered), len(scanned)))
+
+    font = ImageFont.truetype(FONT_PATH, SRC_SIZE)
+    try:
+        font.set_variation_by_axes([WEIGHT])
+    except Exception as exc:
+        print("warning: could not set weight (%s); glyphs may look thin"
+              % exc)
+
+    t0 = time.time()
+    codes, bits = [], []
+    for i, ch in enumerate(ordered):
+        img = Image.new("L", (CANVAS, CANVAS), 0)
+        draw = ImageDraw.Draw(img)
+        draw.text((CANVAS / 2, CANVAS / 2), ch, font=font, fill=255,
+                  anchor="mm")
+        small = img.resize((OUT_SIZE, OUT_SIZE), Image.LANCZOS)
+        px = small.load()
+
+        row = []
+        for y in range(OUT_SIZE):
+            v = 0
+            for x in range(OUT_SIZE):
+                if px[x, y] > THRESHOLD:
+                    v |= (0x8000 >> x)
+            row.append((v >> 8) & 0xFF)
+            row.append(v & 0xFF)
+
+        if any(row):                       # skip blank glyphs
+            codes.append(ord(ch))
+            bits.append(row)
+
+        if i and i % 1000 == 0:
+            print("  %5d / %d  (%.0fs)" % (i, len(ordered),
+                                           time.time() - t0))
+
+    n = len(codes)
+    print("rendered %d glyphs in %.1f s" % (n, time.time() - t0))
+
+    # ---- emit ----
+    with open(OUT, "w") as fh:
+        fh.write("/* Generated by tools/mkfont_cjk.py -- 16x16 CJK glyphs.\n")
+        fh.write(" * Rasterised from Noto Sans CJK at build time; do not edit.\n")
+        fh.write(" * %d glyphs, %d bytes of bitmap data. */\n" % (n, n * GLYPH_BYTES))
+        fh.write('#include <novaos.h>\n\n')
+
+        fh.write("/* Unicode code points, ascending; binary searched at runtime. */\n")
+        fh.write("const uint16_t cjk_codes[%d] = {\n" % n)
+        for i in range(0, n, 12):
+            fh.write("    ")
+            for c in codes[i:i + 12]:
+                fh.write("0x%04X, " % c)
+            fh.write("\n")
+        fh.write("};\n\n")
+
+        fh.write("/* Number of glyphs: sizeof() cannot be applied to an\n")
+        fh.write(" * extern array, so the count is emitted here. */\n")
+        fh.write("const int cjk_table_count = %d;\n\n" % n)
+        fh.write("const uint8_t cjk_bits[%d][%d] = {\n" % (n, GLYPH_BYTES))
+        for i in range(n):
+            fh.write("    ")
+            for b in bits[i]:
+                fh.write("0x%02X," % b)
+            fh.write("\n")
+        fh.write("};\n")
+
+    size = os.path.getsize(OUT)
+    print("wrote %s  (%d glyphs, %d KiB)" % (OUT, n, size // 1024))
+
+
+if __name__ == "__main__":
+    main()

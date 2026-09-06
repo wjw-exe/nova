@@ -1,0 +1,28 @@
+[NovaApp]
+Name=网络信息
+Exec=netinfo
+Comment=查看当前网络连接
+Icon=network
+Color=#3DAEE9
+Desktop=1
+Width=430
+Height=260
+
+[Script]
+heading "网络连接"
+run info ifconfig
+print info
+label ""
+let addr = "本机地址：" + ip()
+print addr
+button "刷新" -> refresh
+button "Ping 网关" -> ping
+print result
+return
+
+refresh:
+return
+
+ping:
+run result ping 10.0.2.2
+return

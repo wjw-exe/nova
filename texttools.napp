@@ -1,0 +1,32 @@
+[NovaApp]
+Name=文本工具
+Exec=texttools
+Comment=对一行文字做变换
+Icon=editor
+Color=#9B59B6
+Desktop=0
+Width=460
+Height=300
+
+[Script]
+heading "文本工具"
+label "请输入文字"
+field input
+button "转大写" -> up
+button "转小写" -> low
+button "数长度" -> len
+label ""
+print result
+return
+
+up:
+let result = upper(input)
+return
+
+low:
+let result = lower(input)
+return
+
+len:
+let result = "长度：" + len(input)
+return

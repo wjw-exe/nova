@@ -1,0 +1,29 @@
+[NovaApp]
+Name=随手记
+Exec=notes
+Comment=把便签保存到 /home/notes.txt
+Icon=editor
+Color=#FDBC4B
+Desktop=1
+Width=470
+Height=290
+
+[Script]
+heading "随手记"
+label "内容保存在 /home/notes.txt"
+field text
+button "保存" -> save
+button "读取" -> load
+label ""
+print status
+return
+
+save:
+writefile /home/notes.txt text
+let status = "便签已保存"
+return
+
+load:
+readfile /home/notes.txt text
+let status = "便签已读取"
+return
