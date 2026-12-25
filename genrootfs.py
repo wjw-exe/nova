@@ -10,9 +10,14 @@ Creates the default NovaFS tree in rootfs/:
 """
 import os
 import struct
+import sys
 import zlib
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "rootfs")
+# The tree goes into <repo>/rootfs (or the directory given on the command
+# line).  The old "..", "rootfs" wrote to the *parent* of the repository, so
+# mkfs.py then packed an empty ./rootfs and the image came out with no files.
+ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else \
+       os.path.join(os.path.dirname(os.path.abspath(__file__)), "rootfs")
 
 
 def w(path, text):

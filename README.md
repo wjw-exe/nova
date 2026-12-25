@@ -105,35 +105,42 @@ qemu-system-i386 -drive file=build/novaos.img,format=raw,if=ide \
 
 ## 目录结构
 
+源码平铺在仓库根目录（内核、引导、构建脚本都在同一层），生成物统一进 `build/`：
+
 ```
 novaos/
-├── boot/           引导扇区（16 位实模式）
-│   ├── stage1.asm  MBR，加载 stage2
-│   └── stage2.asm  读内核、进保护模式、跳 0x100000
-├── kernel/         内核全部源码
-│   ├── entry.asm   32 位入口（清 BSS、设栈、跳 kmain）
-│   ├── isr.asm     中断服务例程桩
-│   ├── link.ld     链接脚本（含内核栈区）
-│   ├── core.c      IDT / PIC / PIT / 键盘 / 鼠标 / 堆
-│   ├── fb.c        VBE 帧缓冲、图形原语、字体渲染
-│   ├── gui.c       合成器、窗口管理、脏矩形、控件
-│   ├── wm.c        面板、开始菜单、桌面图标、应用图标
-│   ├── apps.c      终端 nsh、TTL 控制台
-│   ├── apps2.c     文件管理器、编辑器、画图、计算器、设置…
-│   ├── fs.c        NovaFS 实现
-│   ├── net.c       RTL8139 + TCP/IP 协议栈
-│   ├── script.c    NovaScript 引擎与 .napp 管理
-│   ├── browser.c   / html.c   图形浏览器
-│   ├── sheets.c    NovaSheets 电子表格
-│   ├── games.c     贪吃蛇、扫雷
-│   └── font_*_data.c 字库（由 tools/ 生成，随仓库提供）
-├── packages/       手写 .napp 应用源码
-├── tools/          构建与测试脚本
-├── rootfs/         生成的文件系统树（make 时重建）
-└── NovaOS软件开发手册.txt   完整开发文档
+├── stage1.asm      MBR，加载 stage2
+├── stage2.asm      读内核、进保护模式、把 NovaFS 镜像装到 4 MiB、跳 0x100000
+├── entry.asm       32 位入口（清 BSS、设栈、跳 kmain）
+├── isr.asm         中断服务例程桩
+├── link.ld         链接脚本（含内核栈区）
+├── kernel.h        短类型别名（u8/u32/…）与 PAGE_SIZE，内部头文件
+├── novaos.h        核心类型、boot_info、各子系统对外 API
+├── core.c          IDT / PIC / PIT / 键盘 / 鼠标 / 堆
+├── console.c       串口 + kprintf
+├── fb.c            VBE 帧缓冲、图形原语、字体渲染
+├── gui.c           合成器、窗口管理、脏矩形、控件
+├── wm.c            面板、开始菜单、桌面图标、应用图标
+├── apps.c          终端 nsh、TTL 控制台
+├── apps2.c         文件管理器、编辑器、画图、计算器、设置…
+├── fs.c / fs.h     NovaFS 实现与对外 API
+├── ata.c           ATA PIO 磁盘
+├── net.c           RTL8139 + TCP/IP 协议栈
+├── script.c        NovaScript 引擎与 .napp 管理
+├── browser.c / html.c   图形浏览器
+├── sheets.c        NovaSheets 电子表格
+├── games.c         贪吃蛇、扫雷
+├── font_*_data.c   字库（由 genfont.py 生成，随仓库提供）
+├── mkfs.py         生成 NovaFS 镜像
+├── mkimage.py      拼装可引导磁盘镜像
+├── genrootfs.py    生成 rootfs/ 树
+├── genfont.py      字库生成器
+├── Makefile
+├── build/          make 生成的一切（不在仓库里）
+└── rootfs/         生成的文件系统树（make 时重建）
 ```
 
----
+手写 `.napp` 应用与开发文档不在本仓库中。
 
 ## 磁盘布局
 
@@ -160,7 +167,7 @@ LBA 1024..   NovaFS 镜像（1 MiB）
 
 ## 开发文档
 
-**`NovaOS软件开发手册.txt`**（66 KB，14 章 + 3 附录）覆盖：
+**`NovaOS软件开发手册.txt`**（66 KB，14 章 + 3 附录；单独分发，不在本仓库）覆盖：
 
 - 目录结构与构建流程
 - 启动时序、内存布局、中断体系
@@ -176,7 +183,7 @@ LBA 1024..   NovaFS 镜像（1 MiB）
 
 ## 写一个自己的应用
 
-不需要重新编译内核。在 `packages/` 下新建 `myapp.napp`：
+不需要重新编译内核。把 `myapp.napp` 放进文件系统（例如 `rootfs/apps/`）即可：
 
 ```
 [NovaApp]
