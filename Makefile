@@ -4,6 +4,9 @@
 #    make            build build/novaos.img (bootable hard disk image)
 #    make run        build and start it in QEMU
 #    make clean      remove everything in build/
+#
+#  Sources live flat in the repository root (that is how the tree is
+#  published); everything generated goes to build/.
 # =====================================================================
 
 ARCH      ?= i686
@@ -13,9 +16,6 @@ LD        := $(shell command -v $(ARCH)-elf-ld || command -v ld)
 PYTHON    := python3
 
 BUILD     := build
-BOOT      := boot
-KERNEL    := kernel
-TOOLS     := tools
 ROOTFS    := rootfs
 
 TARGET    := $(BUILD)/novaos.img
@@ -23,15 +23,15 @@ KERNEL_ELF:= $(BUILD)/kernel.elf
 KERNEL_BIN:= $(BUILD)/kernel.bin
 
 # ---- source lists ---------------------------------------------------
-K_C_SRCS := $(sort $(wildcard $(KERNEL)/*.c))
-K_ASM    := $(KERNEL)/entry.asm $(KERNEL)/isr.asm
-K_OBJS   := $(patsubst $(KERNEL)/%.c,$(BUILD)/%.o,$(K_C_SRCS)) \
-            $(patsubst $(KERNEL)/%.asm,$(BUILD)/%.o,$(K_ASM))
+K_C_SRCS := $(sort $(wildcard *.c))
+K_ASM    := entry.asm isr.asm
+K_OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(K_C_SRCS)) \
+            $(patsubst %.asm,$(BUILD)/%.o,$(K_ASM))
 
 BOOT_OBJS := $(BUILD)/stage1.bin $(BUILD)/stage2.bin
 
 # ---- compiler flags -------------------------------------------------
-INCLUDES := -I$(KERNEL)
+INCLUDES := -I.
 CFLAGS   := -m32 -std=gnu11 -O2 -g \
             -ffreestanding -fno-pic -fno-pie -fno-stack-protector \
             -fno-builtin -fno-common -fno-omit-frame-pointer \
@@ -42,7 +42,7 @@ CFLAGS   := -m32 -std=gnu11 -O2 -g \
             $(INCLUDES)
 
 ASFLAGS  := -f elf32
-LDFLAGS  := -m elf_i386 -T $(KERNEL)/link.ld -nostdlib
+LDFLAGS  := -m elf_i386 -T link.ld -nostdlib
 
 # =====================================================================
 .PHONY: all run clean rootfs image dirs
@@ -53,17 +53,17 @@ dirs:
 	@mkdir -p $(BUILD)
 
 # ---- boot sectors ---------------------------------------------------
-$(BUILD)/stage1.bin: $(BOOT)/stage1.asm | dirs
+$(BUILD)/stage1.bin: stage1.asm | dirs
 	$(AS) -f bin $< -o $@
 
-$(BUILD)/stage2.bin: $(BOOT)/stage2.asm | dirs
+$(BUILD)/stage2.bin: stage2.asm | dirs
 	$(AS) -f bin $< -o $@
 
 # ---- kernel ---------------------------------------------------------
-$(BUILD)/%.o: $(KERNEL)/%.c | dirs
+$(BUILD)/%.o: %.c | dirs
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/%.o: $(KERNEL)/%.asm | dirs
+$(BUILD)/%.o: %.asm | dirs
 	$(AS) $(ASFLAGS) $< -o $@
 
 $(KERNEL_ELF): $(K_OBJS)
@@ -74,10 +74,10 @@ $(KERNEL_BIN): $(KERNEL_ELF)
 
 # ---- file system ----------------------------------------------------
 rootfs:
-	$(PYTHON) $(TOOLS)/genrootfs.py
+	$(PYTHON) genrootfs.py
 
 $(BUILD)/novafs.img: rootfs | dirs
-	$(PYTHON) $(TOOLS)/mkfs.py $(ROOTFS) $@ 256
+	$(PYTHON) mkfs.py $(ROOTFS) $@ 256
 
 # ---- disk image -----------------------------------------------------
 #   LBA 0        stage 1 (MBR)
@@ -86,7 +86,7 @@ $(BUILD)/novafs.img: rootfs | dirs
 #   LBA 65..     kernel
 #   LBA 1024..   NovaFS image
 image: $(BOOT_OBJS) $(KERNEL_BIN) $(BUILD)/novafs.img
-	$(PYTHON) $(TOOLS)/mkimage.py \
+	$(PYTHON) mkimage.py \
 	    --stage1 $(BUILD)/stage1.bin \
 	    --stage2 $(BUILD)/stage2.bin \
 	    --kernel $(KERNEL_BIN) \

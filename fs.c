@@ -1,295 +1,264 @@
 /* ============================================================
- *  NovaOS -- NovaFS: a small inode based file system
+ *  NovaOS -- NovaFS
  *
- *  block 0        : super block
- *  block A        : inode bitmap
- *  block B        : data bitmap
- *  block C..      : inode table
- *  block D..      : data blocks
+ *  A small, fully writable inode based file system.  The image is
+ *  produced by mkfs.py and loaded into RAM by stage2 (LBA 1024 ->
+ *  physical 0x00400000).  The kernel works directly on that copy;
+ *  fs_sync() writes it back to the boot disk.
+ *
+ *  Layout (4 KiB blocks), identical on disk and in RAM:
+ *     block 0                     superblock
+ *     block 1 .. 1+n              inode table (128 B per inode)
+ *     next m blocks               block bitmap (1 bit per block, 1 = used)
+ *     data_start ..               file and directory data
+ *
+ *  Inode 0 is reserved, inode 1 is the root directory.  A directory is a
+ *  sequence of 32-byte entries (u32 inode + char name[28]) inside its
+ *  first direct blocks; inode == 0xFFFFFFFF marks a free slot.
  * ============================================================ */
 #include "kernel.h"
+#include "fs.h"
 
-#define FS_LBA_START 8192u          /* partition start, in 512-byte sectors */
-#define SECTORS_PER_BLOCK (PAGE_SIZE / 512)
-#define NOVAFS_MAGIC "NOVAFS10"
+#define RAMDISK_LBA       1024u     /* must match stage2.asm            */
+#define DIRENT_SIZE       32u       /* u32 inode + char name[28]        */
+#define DIRENTS_PER_BLOCK (FS_BLOCK_SIZE / DIRENT_SIZE)
+#define BITS_PER_BLOCK     (FS_BLOCK_SIZE * 8u)
+#define ROOT_INO_DEFAULT   1u
 
-#define INODE_SIZE   128
-#define INODES_PER_BLOCK (PAGE_SIZE / INODE_SIZE)
-#define DIRENT_SIZE  64
-#define DIRENTS_PER_BLOCK (PAGE_SIZE / DIRENT_SIZE)
-
-#define INODE_DIRECT  12
-#define BLK_PER_IND   (PAGE_SIZE / 4)
-
-#define CACHE_BLOCKS  768
-#define INVALID_BLOCK 0xFFFFFFFFu
-
-struct novafs_sb {
-    char magic[8];
-    u32  block_size;
-    u32  total_blocks;
-    u32  inode_count;
-    u32  inode_bitmap;
-    u32  inode_bitmap_blocks;
-    u32  data_bitmap;
-    u32  data_bitmap_blocks;
-    u32  inode_table;
-    u32  inode_table_blocks;
-    u32  data_start;
-    u32  root_ino;
-    u32  blocks_used;
-    u32  reserved[13];
-};
-
-static struct novafs_sb sb;
-static int fs_ready = 0;
-
-struct cache_entry {
-    u32 block;
-    u32 dirty;
-    u64 stamp;
-    u8 *data;
-};
-static struct cache_entry cache[CACHE_BLOCKS];
-static u64 cache_clock;
+static struct fs_super sb;
+static u8     *vol;                 /* ramdisk base                     */
+static u32     vol_bytes;
+static int     fs_ready;
 
 /* ------------------------------------------------------------ */
-/*  block layer                                                 */
+/*  block / bitmap accessors                                    */
 /* ------------------------------------------------------------ */
-static int disk_read_blocks(u32 blk, u32 count, void *buf) {
-    return ata_read_sectors(FS_LBA_START + blk * SECTORS_PER_BLOCK,
-                            count * SECTORS_PER_BLOCK, buf);
-}
-static int disk_write_blocks(u32 blk, u32 count, const void *buf) {
-    return ata_write_sectors(FS_LBA_START + blk * SECTORS_PER_BLOCK,
-                             count * SECTORS_PER_BLOCK, buf);
+static u8 *blk(u32 n)
+{
+    if (!vol || n >= sb.total_blocks) return NULL;
+    return vol + n * FS_BLOCK_SIZE;
 }
 
-void fs_sync(void) {
-    if (!fs_ready) return;
-    for (u32 i = 0; i < CACHE_BLOCKS; i++) {
-        if (cache[i].block != INVALID_BLOCK && cache[i].dirty) {
-            disk_write_blocks(cache[i].block, 1, cache[i].data);
-            cache[i].dirty = 0;
-        }
+static u8 *bm_byte(u32 b)
+{
+    u32 which = b / BITS_PER_BLOCK;
+    u8 *m;
+
+    if (which >= sb.bitmap_blocks) return NULL;
+    m = blk(sb.bitmap_block + which);
+    if (!m) return NULL;
+    return m + ((b % BITS_PER_BLOCK) >> 3);
+}
+
+static int bm_test(u32 b)
+{
+    u8 *p = bm_byte(b);
+    if (!p) return 1;                       /* out of range: pretend used */
+    return (*p >> (b & 7u)) & 1u;
+}
+
+static void bm_set(u32 b, int used)
+{
+    u8 *p = bm_byte(b);
+    if (!p) return;
+    if (used) *p = (u8)(*p | (1u << (b & 7u)));
+    else      *p = (u8)(*p & ~(1u << (b & 7u)));
+}
+
+static u32 block_alloc(void)
+{
+    u32 b;
+
+    for (b = sb.data_start; b < sb.total_blocks; b++) {
+        u8 *p;
+        if (bm_test(b)) continue;
+        p = blk(b);
+        bm_set(b, 1);
+        if (p) memset(p, 0, FS_BLOCK_SIZE);
+        return b;
     }
+    return 0;
 }
 
-static struct cache_entry *cache_find(u32 blk) {
-    for (u32 i = 0; i < CACHE_BLOCKS; i++)
-        if (cache[i].block == blk) return &cache[i];
-    return NULL;
-}
-
-static struct cache_entry *cache_slot(u32 blk) {
-    struct cache_entry *c = cache_find(blk);
-    if (c) { c->stamp = ++cache_clock; return c; }
-
-    /* free slot ? */
-    for (u32 i = 0; i < CACHE_BLOCKS; i++) {
-        if (cache[i].block == INVALID_BLOCK) {
-            if (!cache[i].data) {
-                cache[i].data = (u8 *)kmalloc(PAGE_SIZE);
-                if (!cache[i].data) panic("fs cache oom");
-            }
-            cache[i].block = blk;
-            cache[i].dirty = 0;
-            if (disk_read_blocks(blk, 1, cache[i].data) != 0) {
-                memset(cache[i].data, 0, PAGE_SIZE);
-            }
-            cache[i].stamp = ++cache_clock;
-            return &cache[i];
-        }
-    }
-    /* evict LRU */
-    u32 victim = 0;
-    u64 oldest = ~0ULL;
-    for (u32 i = 0; i < CACHE_BLOCKS; i++) {
-        if (cache[i].stamp < oldest) { oldest = cache[i].stamp; victim = i; }
-    }
-    c = &cache[victim];
-    if (c->dirty) disk_write_blocks(c->block, 1, c->data);
-    c->block = blk;
-    c->dirty = 0;
-    if (disk_read_blocks(blk, 1, c->data) != 0) memset(c->data, 0, PAGE_SIZE);
-    c->stamp = ++cache_clock;
-    return c;
-}
-
-static u8 *fs_block(u32 blk) {
-    if (blk == INVALID_BLOCK || blk >= sb.total_blocks) return NULL;
-    return cache_slot(blk)->data;
-}
-static void fs_block_dirty(u32 blk) {
-    struct cache_entry *c = cache_find(blk);
-    if (c) c->dirty = 1;
-}
-
-/* ------------------------------------------------------------ */
-/*  bitmaps                                                     */
-/* ------------------------------------------------------------ */
-static int bm_get_bit(u32 bitmap_block, u32 idx) {
-    u8 *b = fs_block(bitmap_block + idx / (PAGE_SIZE * 8));
-    if (!b) return 1;
-    return (b[(idx / 8) % PAGE_SIZE] >> (idx & 7)) & 1;
-}
-static void bm_set_bit(u32 bitmap_block, u32 idx, int v) {
-    u8 *b = fs_block(bitmap_block + idx / (PAGE_SIZE * 8));
-    if (!b) return;
-    u32 off = (idx / 8) % PAGE_SIZE;
-    if (v) b[off] |= (u8)(1u << (idx & 7));
-    else   b[off] &= (u8)~(1u << (idx & 7));
-    fs_block_dirty(bitmap_block + idx / (PAGE_SIZE * 8));
-}
-static u32 bm_alloc_bit(u32 bitmap_block, u32 limit) {
-    for (u32 i = 0; i < limit; i++) {
-        if (!bm_get_bit(bitmap_block, i)) {
-            bm_set_bit(bitmap_block, i, 1);
-            return i;
-        }
-    }
-    return INVALID_BLOCK;
+static void block_free(u32 b)
+{
+    if (b >= sb.data_start && b < sb.total_blocks) bm_set(b, 0);
 }
 
 /* ------------------------------------------------------------ */
 /*  inodes                                                      */
 /* ------------------------------------------------------------ */
-static struct novafs_inode *in_get(u32 ino) {
-    if (ino == 0 || ino > sb.inode_count) return NULL;
-    u32 idx = ino - 1;
-    u8 *b = fs_block(sb.inode_table + idx / INODES_PER_BLOCK);
-    if (!b) return NULL;
-    return (struct novafs_inode *)(b + (idx % INODES_PER_BLOCK) * INODE_SIZE);
-}
-static void in_dirty(u32 ino) {
-    if (ino == 0) return;
-    fs_block_dirty(sb.inode_table + (ino - 1) / INODES_PER_BLOCK);
+static struct fs_inode *inode_at(u32 ino)
+{
+    u8 *tbl;
+    u32 off;
+
+    if (!vol || ino >= sb.inode_count) return NULL;
+    tbl = blk(sb.inode_table_block);
+    if (!tbl) return NULL;
+    off = ino * FS_INODE_SIZE;
+    if (off + FS_INODE_SIZE > sb.inode_table_blocks * FS_BLOCK_SIZE) return NULL;
+    return (struct fs_inode *)(tbl + off);
 }
 
-static u32 in_alloc(void) {
-    u32 i = bm_alloc_bit(sb.inode_bitmap, sb.inode_count);
-    if (i == INVALID_BLOCK) return 0;
-    u32 ino = i + 1;
-    struct novafs_inode *in = in_get(ino);
-    memset(in, 0, INODE_SIZE);
-    in->nlink = 0;
-    in->size = 0;
-    in->ctime = (u32)timer_ms();
-    in->mtime = in->ctime;
-    in_dirty(ino);
-    return ino;
-}
+static u32 inode_alloc(u32 type)
+{
+    u32 i;
 
-static void in_free(u32 ino) {
-    struct novafs_inode *in = in_get(ino);
-    if (!in) return;
-    /* release data blocks */
-    for (u32 i = 0; i < INODE_DIRECT; i++) {
-        if (in->direct[i]) {
-            bm_set_bit(sb.data_bitmap, in->direct[i] - sb.data_start, 0);
-            in->direct[i] = 0;
-        }
-    }
-    if (in->indirect) {
-        u32 *tbl = (u32 *)fs_block(in->indirect);
-        if (tbl) {
-            for (u32 i = 0; i < BLK_PER_IND; i++) {
-                if (tbl[i]) bm_set_bit(sb.data_bitmap, tbl[i] - sb.data_start, 0);
-            }
-        }
-        bm_set_bit(sb.data_bitmap, in->indirect - sb.data_start, 0);
-        in->indirect = 0;
-    }
-    in->size = 0;
-    in->type = 0;
-    in_dirty(ino);
-    bm_set_bit(sb.inode_bitmap, ino - 1, 0);
-}
-
-/* return the physical block for logical index `idx`, allocating if needed */
-static u32 in_block(struct novafs_inode *in, u32 ino, u32 idx, int alloc) {
-    if (idx < INODE_DIRECT) {
-        if (in->direct[idx]) return in->direct[idx];
-        if (!alloc) return 0;
-        u32 b = bm_alloc_bit(sb.data_bitmap, sb.total_blocks - sb.data_start);
-        if (b == INVALID_BLOCK) return 0;
-        u32 phys = b + sb.data_start;
-        in->direct[idx] = phys;
-        sb.blocks_used++;
-        in_dirty(ino);
-        u8 *z = fs_block(phys);
-        if (z) { memset(z, 0, PAGE_SIZE); fs_block_dirty(phys); }
-        return phys;
-    }
-    u32 j = idx - INODE_DIRECT;
-    if (j >= BLK_PER_IND) return 0;
-    if (!in->indirect) {
-        if (!alloc) return 0;
-        u32 b = bm_alloc_bit(sb.data_bitmap, sb.total_blocks - sb.data_start);
-        if (b == INVALID_BLOCK) return 0;
-        in->indirect = b + sb.data_start;
-        sb.blocks_used++;
-        in_dirty(ino);
-        u8 *z = fs_block(in->indirect);
-        if (z) { memset(z, 0, PAGE_SIZE); fs_block_dirty(in->indirect); }
-    }
-    u32 *tbl = (u32 *)fs_block(in->indirect);
-    if (!tbl) return 0;
-    if (tbl[j]) return tbl[j];
-    if (!alloc) return 0;
-    u32 b = bm_alloc_bit(sb.data_bitmap, sb.total_blocks - sb.data_start);
-    if (b == INVALID_BLOCK) return 0;
-    tbl[j] = b + sb.data_start;
-    fs_block_dirty(in->indirect);
-    sb.blocks_used++;
-    u8 *z = fs_block(tbl[j]);
-    if (z) { memset(z, 0, PAGE_SIZE); fs_block_dirty(tbl[j]); }
-    return tbl[j];
-}
-
-/* ------------------------------------------------------------ */
-/*  path handling                                               */
-/* ------------------------------------------------------------ */
-static u32 dir_lookup(u32 dir_ino, const char *name) {
-    struct novafs_inode *in = in_get(dir_ino);
-    if (!in || in->type != FT_DIR) return 0;
-    u32 nblocks = (in->size + PAGE_SIZE - 1) / PAGE_SIZE;
-    for (u32 b = 0; b < nblocks; b++) {
-        u32 phys = in_block(in, dir_ino, b, 0);
-        if (!phys) continue;
-        struct novafs_dirent *de = (struct novafs_dirent *)fs_block(phys);
-        if (!de) continue;
-        for (u32 i = 0; i < DIRENTS_PER_BLOCK; i++) {
-            if (!de[i].ino || !de[i].nlen) continue;
-            if (strlen(name) != de[i].nlen) continue;
-            if (memcmp(de[i].name, name, de[i].nlen) == 0) return de[i].ino;
+    for (i = 2; i < sb.inode_count; i++) {          /* 0 reserved, 1 = root */
+        struct fs_inode *in = inode_at(i);
+        if (in && in->type == FS_TYPE_FREE) {
+            memset(in, 0, FS_INODE_SIZE);
+            in->type = type;
+            in->size = 0;
+            return i;
         }
     }
     return 0;
 }
 
-/* resolve an absolute path */
-u32 fs_lookup(const char *path) {
-    if (!fs_ready) return 0;
-    while (*path == '/') path++;
-    if (!*path) return sb.root_ino;
+static void inode_wipe(u32 ino)
+{
+    struct fs_inode *in = inode_at(ino);
+    u32 i;
 
-    u32 cur = sb.root_ino;
-    char comp[64];
+    if (!in) return;
+    for (i = 0; i < FS_DIRECT_BLOCKS; i++)
+        if (in->blocks[i]) {
+            block_free(in->blocks[i]);
+            in->blocks[i] = 0;
+        }
+    memset(in, 0, FS_INODE_SIZE);
+}
+
+/* ------------------------------------------------------------ */
+/*  directory entries                                           */
+/* ------------------------------------------------------------ */
+static struct fs_dirent_raw *dirent_at(struct fs_inode *dir, u32 idx)
+{
+    u32 b = idx / DIRENTS_PER_BLOCK;
+    u8 *p;
+
+    if (b >= FS_DIRECT_BLOCKS || !dir->blocks[b]) return NULL;
+    p = blk(dir->blocks[b]);
+    if (!p) return NULL;
+    return (struct fs_dirent_raw *)(p + (idx % DIRENTS_PER_BLOCK) * DIRENT_SIZE);
+}
+
+static int name_matches(const char *field, const char *name)
+{
+    u32 n = (u32)strlen(name);
+
+    if (n == 0 || n > FS_NAME_MAX) return 0;
+    if (memcmp(field, name, n) != 0) return 0;
+    if (n == FS_NAME_MAX) return 1;          /* name[27] holds no NUL */
+    return field[n] == 0;
+}
+
+static int name_fits(const char *name)
+{
+    u32 n = (u32)strlen(name);
+    return n > 0 && n <= FS_NAME_MAX;
+}
+
+static u32 dir_lookup(u32 dir_ino, const char *name)
+{
+    struct fs_inode *dir = inode_at(dir_ino);
+    u32 count, i;
+
+    if (!dir || dir->type != FS_TYPE_DIR) return 0;
+    count = dir->size / DIRENT_SIZE;
+    for (i = 0; i < count; i++) {
+        struct fs_dirent_raw *de = dirent_at(dir, i);
+        if (!de || de->inode == FS_DIRENT_FREE || de->inode == 0) continue;
+        if (name_matches(de->name, name)) return de->inode;
+    }
+    return 0;
+}
+
+static int dir_add(u32 dir_ino, const char *name, u32 child)
+{
+    struct fs_inode *dir = inode_at(dir_ino);
+    u32 count, i;
+    struct fs_dirent_raw *de;
+
+    if (!dir || dir->type != FS_TYPE_DIR) return -1;
+    if (!name_fits(name)) return -1;
+
+    count = dir->size / DIRENT_SIZE;
+
+    /* reuse a hole left by a delete */
+    for (i = 0; i < count; i++) {
+        de = dirent_at(dir, i);
+        if (de && (de->inode == FS_DIRENT_FREE || de->inode == 0)) {
+            memset(de, 0, DIRENT_SIZE);
+            de->inode = child;
+            memcpy(de->name, name, strlen(name));
+            return 0;
+        }
+    }
+
+    /* append a new entry */
+    if (count >= FS_DIRECT_BLOCKS * DIRENTS_PER_BLOCK) return -1;
+    if (dir->blocks[count / DIRENTS_PER_BLOCK] == 0) {
+        u32 nb = block_alloc();
+        if (!nb) return -1;
+        dir->blocks[count / DIRENTS_PER_BLOCK] = nb;
+    }
+    de = dirent_at(dir, count);
+    if (!de) return -1;
+    memset(de, 0, DIRENT_SIZE);
+    de->inode = child;
+    memcpy(de->name, name, strlen(name));
+    dir->size += DIRENT_SIZE;
+    return 0;
+}
+
+static int dir_remove(u32 dir_ino, const char *name)
+{
+    struct fs_inode *dir = inode_at(dir_ino);
+    u32 count, i;
+
+    if (!dir || dir->type != FS_TYPE_DIR) return -1;
+    count = dir->size / DIRENT_SIZE;
+    for (i = 0; i < count; i++) {
+        struct fs_dirent_raw *de = dirent_at(dir, i);
+        if (!de || de->inode == FS_DIRENT_FREE || de->inode == 0) continue;
+        if (name_matches(de->name, name)) {
+            de->inode = FS_DIRENT_FREE;
+            memset(de->name, 0, sizeof(de->name));
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------ */
+/*  path resolution                                             */
+/* ------------------------------------------------------------ */
+static u32 lookup(const char *path)
+{
+    u32 cur;
+    char comp[FS_NAME_MAX + 1];
+
+    if (!fs_ready || !path) return 0;
+    while (*path == '/') path++;
+    cur = sb.root_inode ? sb.root_inode : ROOT_INO_DEFAULT;
+    if (!*path) return cur;
+
     while (*path) {
-        u32 i = 0;
+        u32 n = 0;
         while (*path && *path != '/') {
-            if (i < sizeof(comp) - 1) comp[i++] = *path;
+            if (n < FS_NAME_MAX) comp[n++] = *path;
             path++;
         }
-        comp[i] = 0;
+        comp[n] = 0;
         while (*path == '/') path++;
-        if (!i) continue;
+        if (n == 0) continue;
         if (comp[0] == '.' && comp[1] == 0) continue;
         if (comp[0] == '.' && comp[1] == '.' && comp[2] == 0) {
-            /* no parent pointer in this simple FS: clamp to root */
-            cur = sb.root_ino;
-            continue;
+            cur = sb.root_inode ? sb.root_inode : ROOT_INO_DEFAULT;
+            continue;                        /* no ".." links: clamp to / */
         }
         cur = dir_lookup(cur, comp);
         if (!cur) return 0;
@@ -297,328 +266,392 @@ u32 fs_lookup(const char *path) {
     return cur;
 }
 
-u32 fs_size(u32 ino) {
-    struct novafs_inode *in = in_get(ino);
-    return in ? in->size : 0;
-}
-u32 fs_type(u32 ino) {
-    struct novafs_inode *in = in_get(ino);
-    return in ? in->type : 0;
-}
+/* split "/a/b/c" into parent inode + leaf name */
+static int split_parent(const char *path, u32 *parent, char *leaf, u32 leafsz)
+{
+    u32 len, slash, i, start;
+    char tmp[128];
 
-/* ------------------------------------------------------------ */
-/*  directory entries                                           */
-/* ------------------------------------------------------------ */
-static int dir_add(u32 dir_ino, const char *name, u32 child_ino, u32 ctype) {
-    struct novafs_inode *din = in_get(dir_ino);
-    if (!din || din->type != FT_DIR) return -1;
-    u32 nlen = strlen(name);
-    if (!nlen || nlen > 57) return -1;
+    if (!path || leafsz < 2) return 0;
+    len = (u32)strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) return 0;
 
-    u32 nblocks = (din->size + PAGE_SIZE - 1) / PAGE_SIZE;
-    for (u32 b = 0; b < nblocks; b++) {
-        u32 phys = in_block(din, dir_ino, b, 0);
-        if (!phys) continue;
-        struct novafs_dirent *de = (struct novafs_dirent *)fs_block(phys);
-        if (!de) continue;
-        for (u32 i = 0; i < DIRENTS_PER_BLOCK; i++) {
-            if (de[i].ino) continue;
-            de[i].ino = child_ino;
-            de[i].type = (u8)ctype;
-            de[i].nlen = (u8)nlen;
-            memcpy(de[i].name, name, nlen);
-            de[i].name[nlen] = 0;
-            fs_block_dirty(phys);
-            return 0;
-        }
-    }
-    /* need a new block */
-    u32 nb = nblocks;
-    u32 phys = in_block(din, dir_ino, nb, 1);
-    if (!phys) return -1;
-    din = in_get(dir_ino);
-    din->size = (nb + 1) * PAGE_SIZE;
-    din->mtime = (u32)timer_ms();
-    in_dirty(dir_ino);
-    struct novafs_dirent *de = (struct novafs_dirent *)fs_block(phys);
-    memset(de, 0, PAGE_SIZE);
-    de[0].ino = child_ino;
-    de[0].type = (u8)ctype;
-    de[0].nlen = (u8)nlen;
-    memcpy(de[0].name, name, nlen);
-    fs_block_dirty(phys);
-    return 0;
-}
+    slash = 0;
+    for (i = 0; i < len; i++) if (path[i] == '/') slash = i + 1;
 
-static int dir_remove(u32 dir_ino, const char *name) {
-    struct novafs_inode *din = in_get(dir_ino);
-    if (!din || din->type != FT_DIR) return -1;
-    u32 nblocks = (din->size + PAGE_SIZE - 1) / PAGE_SIZE;
-    for (u32 b = 0; b < nblocks; b++) {
-        u32 phys = in_block(din, dir_ino, b, 0);
-        if (!phys) continue;
-        struct novafs_dirent *de = (struct novafs_dirent *)fs_block(phys);
-        if (!de) continue;
-        for (u32 i = 0; i < DIRENTS_PER_BLOCK; i++) {
-            if (!de[i].ino || !de[i].nlen) continue;
-            if (strlen(name) != de[i].nlen) continue;
-            if (memcmp(de[i].name, name, de[i].nlen)) continue;
-            de[i].ino = 0;
-            de[i].nlen = 0;
-            de[i].name[0] = 0;
-            fs_block_dirty(phys);
-            return 0;
-        }
-    }
-    return -1;
-}
-
-/* return the parent directory inode of a path */
-static u32 parent_of(const char *path, char *leaf, u32 leafsz) {
-    u32 len = strlen(path);
-    if (!len) return 0;
-    u32 slash = 0;
-    for (u32 i = 0; i < len; i++) if (path[i] == '/') slash = i;
-    if (!slash) return sb.root_ino;
-    char tmp[256];
-    if (slash >= sizeof(tmp)) return 0;
-    memcpy(tmp, path, slash);
-    tmp[slash] = 0;
-    u32 start = slash;
-    while (path[start] == '/') start++;
-    u32 i = 0;
+    start = slash;
+    i = 0;
     while (path[start] && i < leafsz - 1) leaf[i++] = path[start++];
     leaf[i] = 0;
-    return fs_lookup(tmp);
+    if (i == 0) return 0;
+
+    if (slash == 0) {                        /* no slash: parent is root */
+        *parent = sb.root_inode ? sb.root_inode : ROOT_INO_DEFAULT;
+        return 1;
+    }
+
+    memcpy(tmp, path, slash);                /* keep the trailing '/'    */
+    tmp[slash] = 0;
+    *parent = lookup(tmp);
+    return *parent != 0;
 }
 
 /* ------------------------------------------------------------ */
-/*  public file operations                                      */
+/*  byte level file access                                      */
 /* ------------------------------------------------------------ */
-u32 fs_open(const char *path, u32 flags) {
-    (void)flags;
-    return fs_lookup(path);
-}
-
-u32 fs_read(u32 ino, u32 off, void *buf, u32 n) {
-    struct novafs_inode *in = in_get(ino);
-    if (!in) return 0;
-    if (in->type == FT_DIR) return 0;
-    if (off >= in->size) return 0;
-    if (off + n > in->size) n = in->size - off;
+static int read_at(u32 ino, u32 off, void *buf, u32 n)
+{
+    struct fs_inode *in = inode_at(ino);
     u8 *dst = (u8 *)buf;
     u32 done = 0;
+
+    if (!in || in->type != FS_TYPE_FILE) return -1;
+    if (off >= in->size) return 0;
+    if (off + n > in->size) n = in->size - off;
+
     while (done < n) {
-        u32 lb = (off + done) / PAGE_SIZE;
-        u32 o  = (off + done) % PAGE_SIZE;
-        u32 chunk = PAGE_SIZE - o;
+        u32 pos = off + done;
+        u32 lb = pos / FS_BLOCK_SIZE;
+        u32 o  = pos % FS_BLOCK_SIZE;
+        u32 chunk = FS_BLOCK_SIZE - o;
+        u8 *src;
+
         if (chunk > n - done) chunk = n - done;
-        u32 phys = in_block(in, ino, lb, 0);
-        if (!phys) break;
-        u8 *src = fs_block(phys);
+        if (lb >= FS_DIRECT_BLOCKS || !in->blocks[lb]) break;
+        src = blk(in->blocks[lb]);
         if (!src) break;
         memcpy(dst + done, src + o, chunk);
         done += chunk;
-        in = in_get(ino);   /* cache may have moved */
     }
-    return done;
+    return (int)done;
 }
 
-u32 fs_write_file(u32 ino, u32 off, const void *buf, u32 n, u32 size_hint) {
-    (void)size_hint;
-    struct novafs_inode *in = in_get(ino);
-    if (!in || in->type == FT_DIR) return 0;
-
-    if (size_hint && size_hint < in->size) {
-        /* truncate */
-        u32 old_blocks = (in->size + PAGE_SIZE - 1) / PAGE_SIZE;
-        u32 new_blocks = (size_hint + PAGE_SIZE - 1) / PAGE_SIZE;
-        for (u32 b = new_blocks; b < old_blocks; b++) {
-            u32 phys = in_block(in, ino, b, 0);
-            if (phys) {
-                bm_set_bit(sb.data_bitmap, phys - sb.data_start, 0);
-                sb.blocks_used--;
-            }
-        }
-        /* clear direct/indirect slots beyond new_blocks */
-        for (u32 i = new_blocks; i < INODE_DIRECT; i++) in->direct[i] = 0;
-        in->size = size_hint;
-        in_dirty(ino);
-    }
-
+static int write_at(u32 ino, u32 off, const void *buf, u32 n)
+{
+    struct fs_inode *in = inode_at(ino);
     const u8 *src = (const u8 *)buf;
     u32 done = 0;
+
+    if (!in || in->type != FS_TYPE_FILE) return -1;
+    if (off + n > FS_MAX_FILE_SIZE) return -1;
+
     while (done < n) {
         u32 pos = off + done;
-        u32 lb = pos / PAGE_SIZE;
-        u32 o  = pos % PAGE_SIZE;
-        u32 chunk = PAGE_SIZE - o;
+        u32 lb = pos / FS_BLOCK_SIZE;
+        u32 o  = pos % FS_BLOCK_SIZE;
+        u32 chunk = FS_BLOCK_SIZE - o;
+        u8 *dst;
+
         if (chunk > n - done) chunk = n - done;
-        u32 phys = in_block(in, ino, lb, 1);
-        if (!phys) break;
-        u8 *dst = fs_block(phys);
+        if (lb >= FS_DIRECT_BLOCKS) break;
+        if (!in->blocks[lb]) {
+            u32 nb = block_alloc();
+            if (!nb) break;
+            in->blocks[lb] = nb;
+        }
+        dst = blk(in->blocks[lb]);
         if (!dst) break;
         memcpy(dst + o, src + done, chunk);
-        fs_block_dirty(phys);
         done += chunk;
-        in = in_get(ino);
     }
-    in = in_get(ino);
     if (off + done > in->size) in->size = off + done;
-    in->mtime = (u32)timer_ms();
-    in_dirty(ino);
-    return done;
-}
-
-u32 fs_resize(u32 ino, u32 newsize) {
-    struct novafs_inode *in = in_get(ino);
-    if (!in) return 0;
-    if (newsize > in->size) {
-        u32 pos = in->size;
-        while (pos < newsize) {
-            u32 lb = pos / PAGE_SIZE;
-            if (!in_block(in, ino, lb, 1)) break;
-            pos = (lb + 1) * PAGE_SIZE;
-            in = in_get(ino);
-        }
-    }
-    in = in_get(ino);
-    in->size = newsize;
-    in_dirty(ino);
-    return in->size;
-}
-
-u32 fs_create(const char *path, u32 type) {
-    char leaf[64];
-    u32 dir = parent_of(path, leaf, sizeof(leaf));
-    if (!dir) return 0;
-    u32 exist = dir_lookup(dir, leaf);
-    if (exist) return exist;
-    u32 ino = in_alloc();
-    if (!ino) return 0;
-    struct novafs_inode *in = in_get(ino);
-    in->type = type;
-    in->size = 0;
-    in->nlink = 1;
-    in_dirty(ino);
-    if (dir_add(dir, leaf, ino, type) != 0) { in_free(ino); return 0; }
-    return ino;
-}
-
-u32 fs_mkdir(const char *path) {
-    u32 ino = fs_create(path, FT_DIR);
-    if (!ino) return 0;
-    /* "." and ".." entries are implicit; keep size 0 for simplicity */
-    return ino;
-}
-
-u32 fs_unlink(const char *path) {
-    char leaf[64];
-    u32 dir = parent_of(path, leaf, sizeof(leaf));
-    if (!dir) return 0;
-    u32 ino = dir_lookup(dir, leaf);
-    if (!ino) return 0;
-    struct novafs_inode *in = in_get(ino);
-    if (in && in->type == FT_DIR && in->size > 0) {
-        /* non-empty directory (rough check) */
-        for (u32 b = 0; b < (in->size + PAGE_SIZE - 1) / PAGE_SIZE; b++) {
-            u32 phys = in_block(in, ino, b, 0);
-            if (!phys) continue;
-            struct novafs_dirent *de = (struct novafs_dirent *)fs_block(phys);
-            for (u32 i = 0; i < DIRENTS_PER_BLOCK; i++)
-                if (de[i].ino) return 0;
-        }
-    }
-    dir_remove(dir, leaf);
-    if (in && in->nlink) in->nlink--;
-    in_dirty(ino);
-    if (!in || in->nlink == 0) in_free(ino);
-    return 1;
-}
-
-u32 fs_rename(const char *oldp, const char *newp) {
-    char oleaf[64], nleaf[64];
-    u32 odir = parent_of(oldp, oleaf, sizeof(oleaf));
-    u32 ndir = parent_of(newp, nleaf, sizeof(nleaf));
-    if (!odir || !ndir) return 0;
-    u32 ino = dir_lookup(odir, oleaf);
-    if (!ino) return 0;
-    struct novafs_inode *in = in_get(ino);
-    u32 type = in ? in->type : FT_FILE;
-    if (dir_add(ndir, nleaf, ino, type) != 0) return 0;
-    dir_remove(odir, oleaf);
-    return 1;
-}
-
-u32 fs_stat(const char *path, struct stat *st) {
-    u32 ino = fs_lookup(path);
-    if (!ino) return 0;
-    struct novafs_inode *in = in_get(ino);
-    if (!in) return 0;
-    st->ino = ino;
-    st->type = in->type;
-    st->size = in->size;
-    st->nlink = in->nlink;
-    st->ctime = in->ctime;
-    st->mtime = in->mtime;
-    return 1;
-}
-
-u32 fs_readdir(u32 ino, u32 index, char *name, u32 *type, u32 *size) {
-    struct novafs_inode *in = in_get(ino);
-    if (!in || in->type != FT_DIR) return 0;
-    u32 count = 0;
-    u32 nblocks = (in->size + PAGE_SIZE - 1) / PAGE_SIZE;
-    for (u32 b = 0; b < nblocks; b++) {
-        u32 phys = in_block(in, ino, b, 0);
-        if (!phys) continue;
-        struct novafs_dirent *de = (struct novafs_dirent *)fs_block(phys);
-        if (!de) continue;
-        for (u32 i = 0; i < DIRENTS_PER_BLOCK; i++) {
-            if (!de[i].ino || !de[i].nlen) continue;
-            if (count == index) {
-                u32 n = de[i].nlen;
-                memcpy(name, de[i].name, n);
-                name[n] = 0;
-                *type = de[i].type;
-                struct novafs_inode *ci = in_get(de[i].ino);
-                *size = ci ? ci->size : 0;
-                return de[i].ino;
-            }
-            count++;
-        }
-        in = in_get(ino);
-    }
-    return 0;
+    return (int)done;
 }
 
 /* ------------------------------------------------------------ */
-void fs_init(void) {
-    for (u32 i = 0; i < CACHE_BLOCKS; i++) {
-        cache[i].block = INVALID_BLOCK;
-        cache[i].dirty = 0;
-        cache[i].stamp = 0;
-        cache[i].data = NULL;
-    }
-    cache_clock = 0;
+/*  lifecycle                                                   */
+/* ------------------------------------------------------------ */
+int fs_init(void)
+{
+    fs_ready = 0;
+    vol = NULL;
+    vol_bytes = 0;
 
-    u8 *b = (u8 *)kmalloc(PAGE_SIZE);
-    if (disk_read_blocks(0, 1, b) != 0) {
-        kprintf("[fs] disk read error\n");
-        fs_ready = 0;
-        return;
+    if (!g_boot || g_boot->magic != 0x41564F4Eu) return 0;
+    if (!g_boot->ramdisk_addr || g_boot->ramdisk_size < FS_BLOCK_SIZE) return 0;
+
+    vol = (u8 *)(uintptr_t)g_boot->ramdisk_addr;
+    vol_bytes = g_boot->ramdisk_size;
+
+    memcpy(&sb, vol, sizeof(sb));
+    if (memcmp(sb.magic, FS_MAGIC, 8) != 0) {
+        kprintf("  fs      : no NovaFS superblock in the ramdisk\n");
+        return 0;
     }
-    memcpy(&sb, b, sizeof(sb));
-    if (memcmp(sb.magic, NOVAFS_MAGIC, 8) != 0) {
-        kprintf("[fs] no NovaFS superblock at LBA %u\n", FS_LBA_START);
-        fs_ready = 0;
-        return;
+    if (sb.version != 1u ||
+        sb.block_size != FS_BLOCK_SIZE ||
+        sb.total_blocks == 0 ||
+        sb.inode_count < 2 ||
+        sb.root_inode == 0 ||
+        sb.root_inode >= sb.inode_count ||
+        sb.inode_table_block == 0 ||
+        sb.inode_table_block + sb.inode_table_blocks > sb.total_blocks ||
+        sb.bitmap_block == 0 ||
+        sb.bitmap_block + sb.bitmap_blocks > sb.total_blocks ||
+        sb.data_start == 0 ||
+        sb.data_start >= sb.total_blocks ||
+        sb.total_blocks * FS_BLOCK_SIZE > vol_bytes) {
+        kprintf("  fs      : NovaFS superblock is inconsistent\n");
+        return 0;
     }
-    kfree(b);
 
     fs_ready = 1;
     kprintf("  fs      : NovaFS %u blocks (%u KiB), %u inodes\n",
-            sb.total_blocks, sb.total_blocks * 4, sb.inode_count);
+            sb.total_blocks, (sb.total_blocks * FS_BLOCK_SIZE) / 1024u,
+            sb.inode_count);
+    return 1;
 }
 
-int fs_is_ready(void) { return fs_ready; }
+int fs_sync(void)
+{
+    if (!fs_ready || !vol) return -1;
+    if (ata_write(RAMDISK_LBA, vol_bytes / 512u, vol) != 0) return -1;
+    return 0;
+}
+
+int fs_ok(void)
+{
+    return fs_ready;
+}
+
+/* ------------------------------------------------------------ */
+/*  queries                                                     */
+/* ------------------------------------------------------------ */
+int fs_exists(const char *path)
+{
+    return lookup(path) != 0;
+}
+
+int fs_is_dir(const char *path)
+{
+    struct fs_inode *in = inode_at(lookup(path));
+    return in ? (in->type == FS_TYPE_DIR) : 0;
+}
+
+int fs_file_size(const char *path)
+{
+    struct fs_inode *in = inode_at(lookup(path));
+    if (!in || in->type != FS_TYPE_FILE) return -1;
+    return (int)in->size;
+}
+
+u32 fs_total_bytes(void)
+{
+    return fs_ready ? sb.total_blocks * FS_BLOCK_SIZE : 0;
+}
+
+u32 fs_used_bytes(void)
+{
+    u32 b, used = 0;
+
+    if (!fs_ready) return 0;
+    for (b = 0; b < sb.total_blocks; b++)
+        if (bm_test(b)) used++;
+    return used * FS_BLOCK_SIZE;
+}
+
+u32 fs_free_bytes(void)
+{
+    return fs_total_bytes() - fs_used_bytes();
+}
+
+/* ------------------------------------------------------------ */
+/*  data access                                                 */
+/* ------------------------------------------------------------ */
+int fs_read_file(const char *path, void *buf, int max)
+{
+    u32 ino = lookup(path);
+
+    if (!ino || !buf || max <= 0) return -1;
+    return read_at(ino, 0, buf, (u32)max);
+}
+
+int fs_write_file(const char *path, const void *buf, int size)
+{
+    u32 ino, keep, b;
+    struct fs_inode *in;
+    int n;
+
+    if (!fs_ready || size < 0 || (size > 0 && !buf)) return -1;
+    if ((u32)size > FS_MAX_FILE_SIZE) return -1;
+
+    ino = lookup(path);
+    if (!ino) {
+        if (!fs_create(path)) return -1;
+        ino = lookup(path);
+        if (!ino) return -1;
+    }
+    in = inode_at(ino);
+    if (!in || in->type != FS_TYPE_FILE) return -1;
+
+    n = (size > 0) ? write_at(ino, 0, buf, (u32)size) : 0;
+    if (n < 0) return -1;
+
+    in = inode_at(ino);
+    keep = ((u32)size + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE;
+    for (b = keep; b < FS_DIRECT_BLOCKS; b++)
+        if (in->blocks[b]) {
+            block_free(in->blocks[b]);
+            in->blocks[b] = 0;
+        }
+    in->size = (u32)size;
+    return n;
+}
+
+int fs_append_file(const char *path, const void *buf, int size)
+{
+    u32 ino = lookup(path);
+    int cur;
+
+    if (!ino || !buf || size < 0) return -1;
+    cur = fs_file_size(path);
+    if (cur < 0) return -1;
+    if ((u32)cur + (u32)size > FS_MAX_FILE_SIZE) return -1;
+    return write_at(ino, (u32)cur, buf, (u32)size);
+}
+
+/* ------------------------------------------------------------ */
+/*  directory access                                            */
+/* ------------------------------------------------------------ */
+int fs_list_dir(const char *path, fs_dirent_t *out, int max)
+{
+    u32 ino = lookup(path);
+    struct fs_inode *dir;
+    u32 count, i, n = 0;
+
+    if (!ino || !out || max <= 0) return -1;
+    dir = inode_at(ino);
+    if (!dir || dir->type != FS_TYPE_DIR) return -1;
+
+    count = dir->size / DIRENT_SIZE;
+    for (i = 0; i < count && n < (u32)max; i++) {
+        struct fs_dirent_raw *de = dirent_at(dir, i);
+        struct fs_inode *ci;
+
+        if (!de || de->inode == FS_DIRENT_FREE || de->inode == 0) continue;
+        ci = inode_at(de->inode);
+        out[n].inode = de->inode;
+        memset(out[n].name, 0, sizeof(out[n].name));
+        memcpy(out[n].name, de->name, FS_NAME_MAX);
+        out[n].type = ci ? ci->type : FS_TYPE_FREE;
+        out[n].size = ci ? ci->size : 0;
+        n++;
+    }
+    return (int)n;
+}
+
+int fs_mkdir(const char *path)
+{
+    char leaf[FS_NAME_MAX + 1];
+    u32 parent, ino, nb;
+    struct fs_inode *in;
+
+    if (!fs_ready || !split_parent(path, &parent, leaf, sizeof(leaf))) return 0;
+    if (lookup(path)) return 0;
+
+    ino = inode_alloc(FS_TYPE_DIR);
+    if (!ino) return 0;
+    nb = block_alloc();
+    if (!nb) {
+        inode_wipe(ino);
+        return 0;
+    }
+    in = inode_at(ino);
+    in->blocks[0] = nb;
+    in->size = 0;
+
+    if (dir_add(parent, leaf, ino) != 0) {
+        inode_wipe(ino);
+        return 0;
+    }
+    return 1;
+}
+
+int fs_create(const char *path)
+{
+    char leaf[FS_NAME_MAX + 1];
+    u32 parent, ino;
+
+    if (!fs_ready || !split_parent(path, &parent, leaf, sizeof(leaf))) return 0;
+    if (lookup(path)) return 1;              /* already there */
+
+    ino = inode_alloc(FS_TYPE_FILE);
+    if (!ino) return 0;
+    if (dir_add(parent, leaf, ino) != 0) {
+        inode_wipe(ino);
+        return 0;
+    }
+    return 1;
+}
+
+int fs_delete(const char *path)
+{
+    char leaf[FS_NAME_MAX + 1];
+    u32 parent, ino;
+    struct fs_inode *in;
+    u32 count, i;
+
+    if (!fs_ready || !split_parent(path, &parent, leaf, sizeof(leaf))) return 0;
+    ino = lookup(path);
+    if (!ino || ino == sb.root_inode) return 0;
+
+    in = inode_at(ino);
+    if (in && in->type == FS_TYPE_DIR) {
+        count = in->size / DIRENT_SIZE;
+        for (i = 0; i < count; i++) {
+            struct fs_dirent_raw *de = dirent_at(in, i);
+            if (de && de->inode != FS_DIRENT_FREE && de->inode != 0)
+                return 0;                    /* directory not empty */
+        }
+    }
+    if (dir_remove(parent, leaf) != 0) return 0;
+    inode_wipe(ino);
+    return 1;
+}
+
+int fs_rename(const char *from, const char *to)
+{
+    char fleaf[FS_NAME_MAX + 1], tleaf[FS_NAME_MAX + 1];
+    u32 fparent, tparent, ino;
+
+    if (!fs_ready) return 0;
+    if (!split_parent(from, &fparent, fleaf, sizeof(fleaf))) return 0;
+    if (!split_parent(to, &tparent, tleaf, sizeof(tleaf))) return 0;
+
+    ino = lookup(from);
+    if (!ino || ino == sb.root_inode) return 0;
+    if (lookup(to)) return 0;
+    if (dir_add(tparent, tleaf, ino) != 0) return 0;
+    dir_remove(fparent, fleaf);
+    return 1;
+}
+
+int fs_copy(const char *from, const char *to)
+{
+    static u8 scratch[FS_BLOCK_SIZE];
+    u32 src = lookup(from), dst;
+    int total = fs_file_size(from);
+    int done = 0;
+
+    if (!src || total < 0) return 0;
+    if (fs_write_file(to, NULL, 0) < 0) return 0;   /* create or truncate */
+    dst = lookup(to);
+    if (!dst) return 0;
+
+    while (done < total) {
+        int chunk = total - done;
+        int got;
+        if (chunk > (int)FS_BLOCK_SIZE) chunk = (int)FS_BLOCK_SIZE;
+        got = read_at(src, (u32)done, scratch, (u32)chunk);
+        if (got <= 0) return 0;
+        if (write_at(dst, (u32)done, scratch, (u32)got) != got) return 0;
+        done += got;
+    }
+    return 1;
+}
+
+/* kept for callers that only want to know whether the volume mounted */
+int fs_is_ready(void)
+{
+    return fs_ready;
+}

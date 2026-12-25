@@ -31,11 +31,11 @@ struct boot_info *g_boot = (struct boot_info *)0x6000;
 static void banner(void)
 {
     kprintf("\n");
-    kprintf("  _   _  ___  _   _   _    ___  ___ \n");
-    kprintf(" | \\ | |/ _ \\| \\ | | / \\  / _ \\/ __|\n");
-    kprintf(" |  \\| | | | |  \\| |/ _ \\| | | \\__ \\\n");
-    kprintf(" | |\\  | |_| | |\\  / ___ \\ |_| |___) |\n");
-    kprintf(" |_| \\_|\\___/|_| \\_/_/   \\_\\___/|____/\n");
+    kprintf(" _   _                        ___    ____ \n");
+    kprintf("| \\ | |  ___           __ _  / _ \\  / ___|\n");
+    kprintf("|  \\| | / _ \\ __   __ / _` || | | | \\___ \\\n");
+    kprintf("| |\\  || (_) |\\ \\ / /| (_| || |_| | ___) |\n");
+    kprintf("|_| \\_| \\___/  \\ V /  \\__,_| \\___/ |____/ \n");
     kprintf("\n");
     kprintf(" NovaOS 1.0 \"Breeze\"  --  i686, 32-bit, BIOS/MBR\n");
     kprintf(" Copyright (c) 2026 NovaOS contributors\n\n");
